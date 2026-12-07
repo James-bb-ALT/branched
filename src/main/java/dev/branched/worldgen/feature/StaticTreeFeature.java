@@ -2,18 +2,10 @@ package dev.branched.worldgen.feature;
 
 import dev.branched.Branched;
 import dev.branched.core.ResourceId;
-import dev.branched.morphology.BlockPalette;
-import dev.branched.morphology.MorphologyRequest;
 import dev.branched.morphology.PerformancePreset;
-import dev.branched.morphology.RasterizedTree;
-import dev.branched.morphology.ReferenceBlockRasterizer;
-import dev.branched.morphology.TreeSkeleton;
-import dev.branched.species.SpeciesProfile;
-import dev.branched.worldgen.BranchMaterials;
-import dev.branched.worldgen.PlacementResult;
-import dev.branched.worldgen.TreeFitValidator;
+import dev.branched.worldgen.MinecraftTreeGeometrySink;
+import dev.branched.worldgen.TreePlanningService;
 import dev.branched.worldgen.WorldGenPlacementContext;
-import dev.branched.worldgen.WorldGenTreeWriter;
 import dev.branched.worldgen.WorldgenGate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.WorldGenLevel;
@@ -39,7 +31,7 @@ public final class StaticTreeFeature extends Feature<StaticTreeConfiguration> {
     private static final AtomicLong REJECTED = new AtomicLong();
     private static final long FIRST_PLACEMENT_LOGS = 5L;
 
-    private final ReferenceBlockRasterizer rasterizer = new ReferenceBlockRasterizer();
+    private final TreePlanningService planningService = new TreePlanningService();
 
     public StaticTreeFeature() {
         super(StaticTreeConfiguration.CODEC);
@@ -51,12 +43,6 @@ public final class StaticTreeFeature extends Feature<StaticTreeConfiguration> {
             return false;
         }
         ResourceId species = context.config().species();
-        SpeciesProfile profile = WorldgenGate.replaceableProfile(species).orElse(null);
-        if (profile == null) {
-            reject("profile_missing_or_unresolved:" + species);
-            return false;
-        }
-
         WorldGenLevel level = context.level();
         BlockPos origin = context.origin();
         WorldGenPlacementContext world = new WorldGenPlacementContext(level);
@@ -65,53 +51,39 @@ public final class StaticTreeFeature extends Feature<StaticTreeConfiguration> {
             return false;
         }
 
-        BlockPalette palette = new BlockPalette(
-                profile.log(),
-                BranchMaterials.resolve(profile.log()),
-                profile.leaves(),
-                profile.sapling().orElse(null),
-                null);
-        int attempts = WorldgenGate.maxAttempts(context.config().attempts());
         PerformancePreset preset = WorldgenGate.performancePreset();
+        TreePlanningService.PlannedTree planned = planningService.plan(
+                species,
+                origin.getX(),
+                origin.getY(),
+                origin.getZ(),
+                context.config().attempts(),
+                preset,
+                world
+        ).orElse(null);
 
-        for (int attempt = 0; attempt < attempts; attempt++) {
-            MorphologyRequest request = new MorphologyRequest(
-                    level.getSeed(),
-                    world.dimension(),
-                    origin.getX(),
-                    origin.getY(),
-                    origin.getZ(),
-                    attempt,
-                    profile);
-            long attemptStart = System.nanoTime();
-            TreeSkeleton skeleton = Branched.generator().generate(request);
-            long rasterStart = System.nanoTime();
-            RasterizedTree tree = rasterizer.rasterize(skeleton, profile, palette,
-                    origin.getX(), origin.getY(), origin.getZ(), preset);
-            Branched.metrics().recordRasterized(profile, tree,
-                    System.nanoTime() - rasterStart);
-            Branched.metrics().recordAttempt(System.nanoTime() - attemptStart);
-
-            PlacementResult fit = TreeFitValidator.validate(tree, world);
-            if (fit.outcome() != PlacementResult.Outcome.PLACED) {
-                Branched.metrics().recordRejection(fit.reason());
-                reject(fit.reason());
-                continue;
-            }
-
-            int written = WorldGenTreeWriter.write(level, tree, profile, palette);
-            if (written > 0) {
-                long count = PLACED.incrementAndGet();
-                if (count <= FIRST_PLACEMENT_LOGS || count % 250L == 0L) {
-                    LOGGER.info("Branched placed {} at {} {} {}: {} blocks (attempt {}/{})",
-                            profile.id(), origin.getX(), origin.getY(), origin.getZ(),
-                            written, attempt + 1, attempts);
-                }
-                return true;
-            }
-            Branched.metrics().recordRejection("write_failed");
-            reject("write_failed");
+        if (planned == null) {
+            reject("plan_rejected:" + species);
+            return false;
         }
+
+        MinecraftTreeGeometrySink sink = new MinecraftTreeGeometrySink(
+                level, planned.tree(), planned.profile(), planned.palette()
+        );
+        sink.beginTree();
+        sink.commitTree();
+        int written = sink.writtenCount();
+        if (written > 0) {
+            long count = PLACED.incrementAndGet();
+            if (count <= FIRST_PLACEMENT_LOGS || count % 250L == 0L) {
+                LOGGER.info("Branched placed {} at {} {} {}: {} blocks (attempt {}/{})",
+                        planned.profile().id(), origin.getX(), origin.getY(), origin.getZ(),
+                        written, planned.attempt() + 1, WorldgenGate.maxAttempts(context.config().attempts()));
+            }
+            return true;
+        }
+        Branched.metrics().recordRejection("write_failed");
+        reject("write_failed");
         return false;
     }
 
